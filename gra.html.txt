@@ -1,0 +1,372 @@
+<!doctype html>
+<html lang="pl">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no"/>
+<title>Skoczek 2D — Notatnik Edition</title>
+<style>
+  :root {
+    --bg: #0f1226;
+    --fg: #e9ecf1;
+    --accent: #7cf29a;
+    --accent2: #8ab6ff;
+    --danger: #ff6b6b;
+  }
+  html,body{height:100%;margin:0;background:linear-gradient(180deg,#101436,#0b0e22);}
+  body{display:flex;align-items:center;justify-content:center;font-family:system-ui,-apple-system,Segoe UI,Roboto,Ubuntu,'Open Sans','Helvetica Neue',sans-serif;color:var(--fg);}
+  #wrap{width:min(96vw,720px)}
+  #topbar{
+    display:flex;justify-content:space-between;align-items:center;
+    margin:6px 2px 10px 2px;font-weight:700;letter-spacing:.2px;
+  }
+  #topbar .pill{padding:6px 10px;border-radius:999px;background:#111638;border:1px solid #1b2150;box-shadow:0 0 0 1px #0c1030 inset}
+  #topbar .muted{opacity:.8;font-weight:600}
+  canvas{width:100%;height:auto;border-radius:16px;background:#0b0f28;box-shadow:0 10px 30px rgba(0,0,0,.35), inset 0 0 0 1px #1a2050}
+  #help{margin:10px 2px 0 2px;font-size:14px;opacity:.9}
+  #btns{margin-top:10px;display:flex;gap:8px;flex-wrap:wrap}
+  button{
+    cursor:pointer;padding:10px 14px;border-radius:12px;border:1px solid #1b2150;background:#12173a;color:var(--fg);
+    font-weight:700;letter-spacing:.3px;box-shadow:0 2px 0 #050714;transition:transform .05s ease, filter .15s ease;
+  }
+  button:active{transform:translateY(1px)}
+  .ghost{background:transparent}
+  .accent{border-color:#2540a8;background:linear-gradient(180deg,#1b2a6e,#14235e)}
+  .danger{border-color:#61222a;background:linear-gradient(180deg,#3a1116,#2a0c10)}
+</style>
+</head>
+<body>
+  <div id="wrap">
+    <div id="topbar">
+      <div class="pill">Wynik: <span id="score">0</span></div>
+      <div class="pill">Rekord: <span id="best">0</span></div>
+      <div class="pill muted">P — pauza • R — restart</div>
+    </div>
+    <canvas id="game" width="720" height="360" aria-label="Skoczek 2D"></canvas>
+    <div id="btns">
+      <button id="jump" class="accent">Skocz / Tapnij</button>
+      <button id="pause" class="ghost">Pauza</button>
+      <button id="reset" class="danger">Restart</button>
+    </div>
+    <div id="help">Unikaj przeszkód. Kliknij, naciśnij Spację lub Strzałkę w górę, żeby skoczyć. Powodzenia! ✨</div>
+  </div>
+
+<script>
+(() => {
+  const cvs = document.getElementById('game');
+  const ctx = cvs.getContext('2d');
+  const scoreEl = document.getElementById('score');
+  const bestEl = document.getElementById('best');
+  const btnJump = document.getElementById('jump');
+  const btnPause = document.getElementById('pause');
+  const btnReset = document.getElementById('reset');
+
+  // Pixel ratio for crisp canvas on HDPI
+  const DPR = Math.max(1, Math.min(2, Math.floor(window.devicePixelRatio || 1)));
+  function resizeCanvas() {
+    const w = 720, h = 360;
+    cvs.width = w * DPR;
+    cvs.height = h * DPR;
+    cvs.style.width = w + 'px';
+    cvs.style.height = h + 'px';
+    ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  }
+  resizeCanvas();
+  window.addEventListener('resize', resizeCanvas);
+
+  // Game state
+  let running = true;
+  let gameOver = false;
+  let time = 0;
+  let score = 0;
+  let best = Number(localStorage.getItem('skoczek_best') || 0);
+  bestEl.textContent = best;
+
+  const world = {
+    gravity: 0.6,
+    groundY: cvs.height / DPR - 60,
+    speed: 4,
+    hue: 200
+  };
+
+  const player = {
+    x: 80, y: 0, w: 28, h: 28,
+    vy: 0,
+    onGround: false,
+    jumpForce: -10,
+    jump() {
+      if (this.onGround) {
+        this.vy = this.jumpForce;
+        this.onGround = false;
+      } else if (this.vy > -2) {
+        // mały "coyote time" – drobne wybicie w locie
+        this.vy = Math.min(this.vy - 2, this.jumpForce * 0.8);
+      }
+    },
+    update() {
+      this.vy += world.gravity;
+      this.y += this.vy;
+      if (this.y + this.h >= world.groundY) {
+        this.y = world.groundY - this.h;
+        this.vy = 0;
+        this.onGround = true;
+      }
+    },
+    draw() {
+      // ciało
+      roundedRect(ctx, this.x, this.y, this.w, this.h, 6, '#7cf29a');
+      // oczy
+      ctx.fillStyle = '#0b0f28';
+      ctx.fillRect(this.x + 7, this.y + 9, 4, 6);
+      ctx.fillRect(this.x + 17, this.y + 9, 4, 6);
+    }
+  };
+  player.y = world.groundY - player.h;
+
+  // Obstacles
+  const obstacles = [];
+  let spawnTimer = 0;
+
+  function spawnObstacle() {
+    const minH = 24, maxH = 54;
+    const h = rand(minH, maxH);
+    const w = rand(18, 30);
+    const gapBoost = Math.max(0, 12 - Math.min(10, Math.floor(score/5))); // odrobina trudniej z czasem
+    obstacles.push({
+      x: cvs.width / DPR + w,
+      y: world.groundY - h,
+      w, h,
+      passed: false,
+      color: `hsl(${world.hue + rand(-20,20)}, 80%, 65%)`,
+      spike: Math.random() < 0.35 // czasem trójkątna przeszkoda
+    });
+    spawnTimer = rand(45 - Math.min(25, Math.floor(score/3)) + gapBoost, 80);
+  }
+
+  // Utils
+  function rand(a,b){return Math.floor(Math.random()*(b-a+1))+a;}
+  function clamp(v,a,b){return Math.max(a,Math.min(b,v));}
+  function aabb(a,b){
+    return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+  }
+  function roundedRect(ctx,x,y,w,h,r,fill){
+    const rr = Math.min(r, w/2, h/2);
+    ctx.beginPath();
+    ctx.moveTo(x+rr,y);
+    ctx.arcTo(x+w,y,x+w,y+h,rr);
+    ctx.arcTo(x+w,y+h,x,y+h,rr);
+    ctx.arcTo(x,y+h,x,y,rr);
+    ctx.arcTo(x,y,x+w,y,rr);
+    ctx.closePath();
+    ctx.fillStyle = fill; ctx.fill();
+  }
+
+  // Input
+  function handleJump(e){ e && e.preventDefault(); if(!gameOver) player.jump(); else resetGame(); }
+  window.addEventListener('keydown', (e)=>{
+    if(e.code==='Space'||e.code==='ArrowUp'){ e.preventDefault(); handleJump(); }
+    if(e.code==='KeyP'){ togglePause(); }
+    if(e.code==='KeyR'){ resetGame(); }
+  }, {passive:false});
+  ['pointerdown','touchstart'].forEach(evt=>{
+    cvs.addEventListener(evt, handleJump, {passive:false});
+    btnJump.addEventListener(evt, handleJump, {passive:false});
+  });
+  btnPause.addEventListener('click', togglePause);
+  btnReset.addEventListener('click', resetGame);
+
+  function togglePause(){
+    if(gameOver) return;
+    running = !running;
+    if (running) loop();
+  }
+
+  function resetGame(){
+    score = 0; scoreEl.textContent = score;
+    obstacles.length = 0;
+    player.x = 80; player.y = world.groundY - player.h; player.vy = 0; player.onGround = true;
+    world.speed = 4; world.hue = 200;
+    spawnTimer = 0; time = 0; gameOver = false; running = true;
+    loop();
+  }
+
+  // Drawing helpers
+  function drawBackground() {
+    // pasy tła
+    ctx.fillStyle = '#0b0f28';
+    ctx.fillRect(0,0,cvs.width/DPR,cvs.height/DPR);
+    // parallax „góry”
+    ctx.globalAlpha = 0.15;
+    ctx.fillStyle = '#5a6cff';
+    for(let i=0;i<6;i++){
+      const y = 210 + Math.sin((time*0.02+i)*0.7)*8;
+      ctx.beginPath();
+      ctx.moveTo(-50, y);
+      for(let x=-50; x<=cvs.width/DPR+50; x+=40){
+        const dy = Math.sin((x*0.02)+(time*0.02+i))*10;
+        ctx.lineTo(x, y + dy + i*10);
+      }
+      ctx.lineTo(cvs.width/DPR+50, cvs.height/DPR);
+      ctx.lineTo(-50, cvs.height/DPR);
+      ctx.closePath();
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+
+    // ziemia
+    ctx.fillStyle = '#0f1334';
+    ctx.fillRect(0, world.groundY, cvs.width/DPR, cvs.height/DPR - world.groundY);
+
+    // linia ziemi
+    ctx.fillStyle = '#1b2150';
+    ctx.fillRect(0, world.groundY, cvs.width/DPR, 3);
+
+    // „gwiazdki”
+    ctx.save();
+    ctx.globalAlpha = 0.8;
+    ctx.fillStyle = '#c8d2ff';
+    for(let i=0;i<40;i++){
+      const sx = (i*57 + time*0.4) % (cvs.width/DPR);
+      const sy = (i*23 % 160) + 10;
+      ctx.fillRect(cvs.width/DPR - sx, sy, 2, 2);
+    }
+    ctx.restore();
+  }
+
+  function drawObstacle(o){
+    if(o.spike){
+      ctx.fillStyle = o.color;
+      ctx.beginPath();
+      ctx.moveTo(o.x, o.y + o.h);
+      ctx.lineTo(o.x + o.w/2, o.y);
+      ctx.lineTo(o.x + o.w, o.y + o.h);
+      ctx.closePath();
+      ctx.fill();
+    } else {
+      roundedRect(ctx, o.x, o.y, o.w, o.h, 6, o.color);
+    }
+  }
+
+  function drawUI(){
+    if(gameOver){
+      ctx.save();
+      ctx.fillStyle = 'rgba(0,0,0,.55)';
+      ctx.fillRect(0,0,cvs.width/DPR,cvs.height/DPR);
+      ctx.fillStyle = '#e9ecf1';
+      ctx.font = '700 28px system-ui,Segoe UI,Roboto';
+      ctx.textAlign = 'center';
+      ctx.fillText('GAME OVER', cvs.width/(2*DPR), cvs.height/(2*DPR) - 8);
+      ctx.font = '600 16px system-ui,Segoe UI,Roboto';
+      ctx.fillText('Kliknij / Spacja — zagraj ponownie', cvs.width/(2*DPR), cvs.height/(2*DPR) + 18);
+      ctx.restore();
+    } else if (!running){
+      ctx.save();
+      ctx.fillStyle = 'rgba(0,0,0,.45)';
+      ctx.fillRect(0,0,cvs.width/DPR,cvs.height/DPR);
+      ctx.fillStyle = '#e9ecf1';
+      ctx.font = '700 24px system-ui,Segoe UI,Roboto';
+      ctx.textAlign = 'center';
+      ctx.fillText('PAUZA', cvs.width/(2*DPR), cvs.height/(2*DPR));
+      ctx.restore();
+    }
+  }
+
+  // Main loop
+  function update(){
+    time++;
+
+    // zwiększaj prędkość co jakiś czas
+    if (time % 240 === 0) {
+      world.speed = clamp(world.speed + 0.2, 4, 10);
+      world.hue = (world.hue + 10) % 360;
+    }
+
+    player.update();
+
+    // spawn
+    spawnTimer--;
+    if(spawnTimer <= 0) spawnObstacle();
+
+    // move & collide
+    for(let i=obstacles.length-1;i>=0;i--){
+      const o = obstacles[i];
+      o.x -= world.speed;
+      if (!o.passed && o.x + o.w < player.x) {
+        o.passed = true;
+        score += 1;
+        scoreEl.textContent = score;
+      }
+      // collision box for spikes approximated as bounding box
+      if(aabb(player, o)){
+        // precyzyjniej dla trójkąta: prosty test barycentryczny
+        if(o.spike){
+          if (collideTriangle(player, o)) {
+            endGame();
+            break;
+          }
+        } else {
+          endGame();
+          break;
+        }
+      }
+      if(o.x + o.w < -60) obstacles.splice(i,1);
+    }
+  }
+
+  function collideTriangle(rect, o){
+    // Spike triangle points
+    const A = {x:o.x, y:o.y+o.h}, B={x:o.x+o.w/2,y:o.y}, C={x:o.x+o.w,y:o.y+o.h};
+    // check any of rect's corners inside triangle
+    const corners = [
+      {x:rect.x, y:rect.y},
+      {x:rect.x+rect.w, y:rect.y},
+      {x:rect.x, y:rect.y+rect.h},
+      {x:rect.x+rect.w, y:rect.y+rect.h},
+    ];
+    for (const P of corners){
+      if (pointInTriangle(P,A,B,C)) return true;
+    }
+    // rough fallback: if triangle base overlaps rect vertically
+    return false;
+  }
+  function pointInTriangle(P,A,B,C){
+    function area(ax,ay,bx,by,cx,cy){
+      return Math.abs((ax*(by-cy)+bx*(cy-ay)+cx*(ay-by))/2);
+    }
+    const Aall = area(A.x,A.y,B.x,B.y,C.x,C.y);
+    const A1 = area(P.x,P.y,B.x,B.y,C.x,C.y);
+    const A2 = area(A.x,A.y,P.x,P.y,C.x,C.y);
+    const A3 = area(A.x,A.y,B.x,B.y,P.x,P.y);
+    return Math.abs(A1+A2+A3 - Aall) < 0.5;
+  }
+
+  function render(){
+    drawBackground();
+    // ground dash marks
+    ctx.fillStyle = '#22306b';
+    for(let x= (-(time*world.speed)%40); x<cvs.width/DPR; x+=40){
+      ctx.fillRect(x, world.groundY+6, 24, 3);
+    }
+    // player & obstacles
+    player.draw();
+    obstacles.forEach(drawObstacle);
+    drawUI();
+  }
+
+  function endGame(){
+    gameOver = true; running = false;
+    if(score > best){ best = score; localStorage.setItem('skoczek_best', best); bestEl.textContent = best; }
+  }
+
+  function loop(){
+    if(!running) { drawUI(); return; }
+    update();
+    render();
+    requestAnimationFrame(loop);
+  }
+
+  // Start
+  loop();
+})();
+</script>
+</body>
+</html>
